@@ -1,6 +1,8 @@
 use clap::Parser;
+use periphery::backend::bluez::BluezBackend;
 use periphery::backend::hid::HidBackend;
 use periphery::backend::service::collect_snapshot_once;
+use periphery::domain::JsonSnapshot;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -14,9 +16,21 @@ struct Cli {
     #[arg(long)]
     list: bool,
 
+    /// Print detected devices and battery levels as JSON to stdout and exit.
+    #[arg(long)]
+    json: bool,
+
     /// Inspect raw HID interfaces for supported/known 2.4 GHz receivers and exit.
     #[arg(long)]
     probe: bool,
+
+    /// Connect a paired Bluetooth device by BlueZ D-Bus object path and exit.
+    #[arg(long, value_name = "OBJECT_PATH")]
+    connect: Option<String>,
+
+    /// Disconnect a Bluetooth device by BlueZ D-Bus object path and exit.
+    #[arg(long, value_name = "OBJECT_PATH")]
+    disconnect: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -30,6 +44,38 @@ fn main() -> anyhow::Result<()> {
     if cli.probe {
         let report = HidBackend::new().probe_report();
         print!("{report}");
+        return Ok(());
+    }
+
+    if let Some(object_path) = cli.connect {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let bz = BluezBackend::connect_system().await?;
+            bz.connect_device(&object_path).await
+        })?;
+        return Ok(());
+    }
+
+    if let Some(object_path) = cli.disconnect {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let bz = BluezBackend::connect_system().await?;
+            bz.disconnect_device(&object_path).await
+        })?;
+        return Ok(());
+    }
+
+    if cli.json {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let snapshot = rt.block_on(collect_snapshot_once());
+        let json = JsonSnapshot::from_snapshot(&snapshot);
+        println!("{}", serde_json::to_string(&json)?);
         return Ok(());
     }
 
