@@ -42,8 +42,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("Periphery UI bootstrap (coming in Milestone 6)");
-    Ok(())
+    periphery::ui::run_gui()
 }
 
 fn print_device_table(snapshot: &periphery::domain::DeviceSnapshot) {
