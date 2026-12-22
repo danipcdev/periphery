@@ -137,7 +137,23 @@ impl PeripheryApp {
                     handler
                 });
 
-            container = container.child(render_device_card(device, &self.theme, toggle_cb));
+            let forget_cb: Option<ClickHandler> = if device.is_wired() && !device.connected {
+                let id = device.id.clone();
+                let cmd_tx = self.cmd_tx.clone();
+                let handler: ClickHandler = Box::new(move |_ev, _w, _cx| {
+                    let _ = cmd_tx.try_send(DeviceCommand::ForgetWired { id: id.clone() });
+                });
+                Some(handler)
+            } else {
+                None
+            };
+
+            container = container.child(render_device_card(
+                device,
+                &self.theme,
+                toggle_cb,
+                forget_cb,
+            ));
         }
 
         container.into_any_element()
@@ -162,7 +178,13 @@ impl Render for PeripheryApp {
             .snapshot
             .devices
             .iter()
-            .filter(|d| !d.connected)
+            .filter(|d| !d.connected && !d.is_wired())
+            .collect();
+        let disconnected_wired: Vec<&Device> = self
+            .snapshot
+            .devices
+            .iter()
+            .filter(|d| !d.connected && d.is_wired())
             .collect();
 
         let refresh_entity = cx.entity().downgrade();
@@ -283,6 +305,13 @@ impl Render for PeripheryApp {
             }
             if !standby.is_empty() {
                 body = body.child(self.render_section("STANDBY & PAIRED", &standby, cx));
+            }
+            if !disconnected_wired.is_empty() {
+                body = body.child(self.render_section(
+                    "RECENTLY CONNECTED (WIRED)",
+                    &disconnected_wired,
+                    cx,
+                ));
             }
         }
 

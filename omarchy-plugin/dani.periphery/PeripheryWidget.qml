@@ -99,9 +99,16 @@ Panel {
       }
       try {
         var data = JSON.parse(fetchProc.buffer)
-        root.devices = data.devices || []
+        var all = data.devices || []
+        // Keep the top-bar popup focused: hide disconnected wired USB history (shown in full GPUI app).
+        var visible = []
+        for (var i = 0; i < all.length; i++) {
+          if (all[i].isWired && !all[i].connected) continue
+          visible.push(all[i])
+        }
+        root.devices = visible
         root.activeCount = data.activeCount || 0
-        root.totalCount = data.totalCount || 0
+        root.totalCount = visible.length
         root.lowestBattery = (data.lowestBattery === null || data.lowestBattery === undefined)
           ? -1 : data.lowestBattery
         root.hasLowBattery = !!data.hasLowBattery
@@ -598,6 +605,28 @@ Panel {
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.bodySmall
                         font.bold: true
+                      }
+                    }
+
+                    // Wired USB badge
+                    Rectangle {
+                      visible: card.dev.batteryKind === "wired"
+                      anchors.right: parent.right
+                      width: wiredLbl.implicitWidth + Style.space(10)
+                      height: Style.space(20)
+                      radius: Style.space(4)
+                      color: Qt.alpha(root.fgPopup, 0.07)
+                      border.width: 1
+                      border.color: Qt.alpha(root.fgPopup, 0.12)
+
+                      Text {
+                        id: wiredLbl
+                        anchors.centerIn: parent
+                        text: "Wired"
+                        color: root.fgPopup
+                        opacity: 0.75
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
                       }
                     }
 

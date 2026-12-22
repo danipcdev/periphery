@@ -9,12 +9,13 @@ use crate::ui::battery_bar::render_battery;
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static>;
 
-/// Render a single wireless peripheral card with transport badge, battery telemetry,
-/// and optional Bluetooth Connect/Disconnect button.
+/// Render a single peripheral card with transport badge, battery/wired telemetry,
+/// and optional Bluetooth Connect/Disconnect or Wired Forget button.
 pub fn render_device_card(
     device: &Device,
     theme: &ThemePalette,
     on_toggle_bt: Option<ClickHandler>,
+    on_forget_wired: Option<ClickHandler>,
 ) -> AnyElement {
     let status_dot = if device.connected {
         theme.battery_high
@@ -23,6 +24,8 @@ pub fn render_device_card(
     };
     let status_text = if device.connected {
         "Connected"
+    } else if device.is_wired() {
+        "Disconnected"
     } else {
         "Standby"
     };
@@ -75,6 +78,25 @@ pub fn render_device_card(
 
     if device.supports_bluetooth_toggle {
         right_col = right_col.child(render_bt_action_button(device, theme, on_toggle_bt));
+    } else if let Some(forget_handler) = on_forget_wired {
+        let elem_id = SharedString::from(format!("forget-btn-{}", device.id));
+        let hover_bg = theme.surface_hover;
+        right_col = right_col.child(
+            div()
+                .id(elem_id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(theme.bg)
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |ev, window, cx| forget_handler(ev, window, cx))
+                .child("Forget"),
+        );
     }
 
     div()

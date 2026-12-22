@@ -17,6 +17,17 @@ pub fn render_battery(battery: &BatteryInfo, theme: &ThemePalette) -> AnyElement
             case,
             charging,
         } => render_split_earbuds(*left, *right, *case, *charging, theme),
+        BatteryInfo::Wired => div()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(theme.bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.text_muted)
+            .child("Wired")
+            .into_any_element(),
         BatteryInfo::Unavailable { reason } => div()
             .text_xs()
             .text_color(theme.text_muted)
