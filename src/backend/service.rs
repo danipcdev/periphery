@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
@@ -8,9 +8,11 @@ use tracing::{debug, error, warn};
 use crate::backend::bluez::BluezBackend;
 use crate::backend::hid::HidBackend;
 use crate::backend::upower::{UpowerBackend, read_sysfs_peripheral_batteries};
+use crate::backend::xiaomi_bt::{XiaomiBtClient, XiaomiSplitBattery};
 use crate::domain::{DeviceActionState, DeviceCommand, DeviceId, DeviceSnapshot, merge_sources};
 
 const HID_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const XIAOMI_POLL_COOLDOWN: Duration = Duration::from_secs(20);
 
 /// Events pushed from the background device service into the GPUI UI layer.
 #[derive(Debug, Clone)]
@@ -22,7 +24,9 @@ pub enum ServiceEvent {
     },
 }
 
-/// Collect a one-shot snapshot across BlueZ, UPower/sysfs, and 2.4 GHz `hidraw` backends.
+type XiaomiCache = HashMap<DeviceId, (Instant, XiaomiSplitBattery)>;
+
+/// Collect a one-shot snapshot across BlueZ, Xiaomi RFCOMM, UPower/sysfs, and 2.4 GHz `hidraw`.
 pub async fn collect_snapshot_once() -> DeviceSnapshot {
     let hid_backend = Arc::new(HidBackend::new());
     let (bluez, upower) = match zbus::Connection::system().await {
@@ -36,37 +40,96 @@ pub async fn collect_snapshot_once() -> DeviceSnapshot {
         }
     };
 
-    collect_with_backends(
+    let xiaomi = if bluez.is_some() {
+        match XiaomiBtClient::connect_system().await {
+            Ok(client) => Some(client),
+            Err(err) => {
+                debug!("Xiaomi MMA profile registration unavailable: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut cache = XiaomiCache::new();
+    let snapshot = collect_with_backends(
         bluez.as_ref(),
         upower.as_ref(),
+        xiaomi.as_ref(),
+        &mut cache,
+        true,
         &hid_backend,
         &HashMap::new(),
     )
-    .await
+    .await;
+
+    if let Some(client) = xiaomi {
+        client.unregister().await;
+    }
+
+    snapshot
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_with_backends(
     bluez: Option<&BluezBackend>,
     upower: Option<&UpowerBackend>,
+    xiaomi: Option<&XiaomiBtClient>,
+    xiaomi_cache: &mut XiaomiCache,
+    force_xiaomi_poll: bool,
     hid_backend: &Arc<HidBackend>,
     pending_actions: &HashMap<DeviceId, DeviceActionState>,
 ) -> DeviceSnapshot {
     let mut warnings = Vec::new();
 
-    let bluez_devices = match bluez {
-        Some(bz) => match bz.list_devices().await {
-            Ok(list) => list,
+    let (mut bluez_devices, xiaomi_targets) = match bluez {
+        Some(bz) => match bz.scan_devices().await {
+            Ok(scan) => (scan.devices, scan.xiaomi_mma_targets),
             Err(err) => {
                 warn!("BlueZ query failed: {err:#}");
                 warnings.push(format!("Bluetooth unavailable: {err}"));
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         },
         None => {
             warnings.push("System D-Bus unavailable (Bluetooth disabled)".to_string());
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
+
+    // Evict cached Xiaomi split telemetry for devices that are no longer connected.
+    let active_xiaomi_ids: HashSet<DeviceId> =
+        xiaomi_targets.iter().map(|(id, _)| id.clone()).collect();
+    xiaomi_cache.retain(|id, _| active_xiaomi_ids.contains(id));
+
+    // Enrich connected Xiaomi 0xFD2D earbuds with split Left / Right / Case telemetry.
+    if let Some(client) = xiaomi {
+        let now = Instant::now();
+        for (id, object_path) in &xiaomi_targets {
+            let needs_query = force_xiaomi_poll
+                || xiaomi_cache
+                    .get(id)
+                    .is_none_or(|(ts, _)| now.duration_since(*ts) >= XIAOMI_POLL_COOLDOWN);
+
+            if needs_query {
+                match client.query_split_battery(object_path).await {
+                    Ok(split) => {
+                        xiaomi_cache.insert(id.clone(), (Instant::now(), split));
+                    }
+                    Err(err) => {
+                        debug!("Xiaomi RFCOMM battery query skipped for {object_path}: {err:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    for dev in &mut bluez_devices {
+        if let Some((_, split)) = xiaomi_cache.get(&dev.id) {
+            dev.battery = split.to_battery_info();
+        }
+    }
 
     let upower_devices = match upower {
         Some(up) => match up.list_devices().await {
@@ -142,6 +205,18 @@ async fn service_loop(
         }
     };
 
+    let xiaomi = if bluez.is_some() {
+        match XiaomiBtClient::connect_system().await {
+            Ok(client) => Some(client),
+            Err(err) => {
+                debug!("Xiaomi MMA profile unavailable: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let (bluez_change_tx, mut bluez_change_rx) = mpsc::channel::<()>(16);
     if let Some(ref bz) = bluez {
         bz.spawn_watcher(bluez_change_tx);
@@ -149,22 +224,28 @@ async fn service_loop(
 
     let (action_done_tx, mut action_done_rx) = mpsc::channel::<(DeviceId, Result<(), String>)>(16);
     let mut pending_actions: HashMap<DeviceId, DeviceActionState> = HashMap::new();
+    let mut xiaomi_cache = XiaomiCache::new();
 
     // Initial full snapshot.
     let initial = collect_with_backends(
         bluez.as_ref(),
         upower.as_ref(),
+        xiaomi.as_ref(),
+        &mut xiaomi_cache,
+        true,
         &hid_backend,
         &pending_actions,
     )
     .await;
     if evt_tx.send(ServiceEvent::Snapshot(initial)).await.is_err() {
+        if let Some(client) = xiaomi {
+            client.unregister().await;
+        }
         return;
     }
 
     let mut poll_interval = tokio::time::interval(HID_POLL_INTERVAL);
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume the immediate first tick since we just collected the initial snapshot.
     poll_interval.tick().await;
 
     loop {
@@ -173,6 +254,9 @@ async fn service_loop(
                 let snap = collect_with_backends(
                     bluez.as_ref(),
                     upower.as_ref(),
+                    xiaomi.as_ref(),
+                    &mut xiaomi_cache,
+                    true,
                     &hid_backend,
                     &pending_actions,
                 ).await;
@@ -182,11 +266,14 @@ async fn service_loop(
             }
             Some(()) = bluez_change_rx.recv() => {
                 // Coalesce rapid bursts of BlueZ PropertiesChanged signals.
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 while bluez_change_rx.try_recv().is_ok() {}
                 let snap = collect_with_backends(
                     bluez.as_ref(),
                     upower.as_ref(),
+                    xiaomi.as_ref(),
+                    &mut xiaomi_cache,
+                    false,
                     &hid_backend,
                     &pending_actions,
                 ).await;
@@ -207,6 +294,9 @@ async fn service_loop(
                 let snap = collect_with_backends(
                     bluez.as_ref(),
                     upower.as_ref(),
+                    xiaomi.as_ref(),
+                    &mut xiaomi_cache,
+                    true,
                     &hid_backend,
                     &pending_actions,
                 ).await;
@@ -223,6 +313,9 @@ async fn service_loop(
                         let snap = collect_with_backends(
                             bluez.as_ref(),
                             upower.as_ref(),
+                            xiaomi.as_ref(),
+                            &mut xiaomi_cache,
+                            true,
                             &hid_backend,
                             &pending_actions,
                         ).await;
@@ -242,6 +335,9 @@ async fn service_loop(
                         let snap = collect_with_backends(
                             bluez.as_ref(),
                             upower.as_ref(),
+                            xiaomi.as_ref(),
+                            &mut xiaomi_cache,
+                            false,
                             &hid_backend,
                             &pending_actions,
                         ).await;
@@ -268,6 +364,9 @@ async fn service_loop(
                         let snap = collect_with_backends(
                             bluez.as_ref(),
                             upower.as_ref(),
+                            xiaomi.as_ref(),
+                            &mut xiaomi_cache,
+                            false,
                             &hid_backend,
                             &pending_actions,
                         ).await;
@@ -285,5 +384,9 @@ async fn service_loop(
                 }
             }
         }
+    }
+
+    if let Some(client) = xiaomi {
+        client.unregister().await;
     }
 }

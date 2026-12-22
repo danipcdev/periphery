@@ -9,6 +9,7 @@ use zbus::names::BusName;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
+use crate::backend::xiaomi_bt::XIAOMI_MMA_UUID;
 use crate::domain::{
     BatteryInfo, ChargingState, ConnectionKind, Device, DeviceActionState, DeviceCategory,
     DeviceId, normalize_mac,
@@ -17,6 +18,13 @@ use crate::domain::{
 const BLUEZ_SERVICE: &str = "org.bluez";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 const BATTERY_IFACE: &str = "org.bluez.Battery1";
+
+/// Result of a BlueZ scan including connected devices that advertise Xiaomi's `0000fd2d` service.
+#[derive(Debug, Default)]
+pub struct BluezScanResult {
+    pub devices: Vec<Device>,
+    pub xiaomi_mma_targets: Vec<(DeviceId, String)>,
+}
 
 /// BlueZ D-Bus backend for Bluetooth peripheral discovery, battery reading, and connect/disconnect.
 #[derive(Clone)]
@@ -42,6 +50,11 @@ impl BluezBackend {
 
     /// Enumerate paired or currently connected Bluetooth devices along with their Battery1 level.
     pub async fn list_devices(&self) -> Result<Vec<Device>> {
+        Ok(self.scan_devices().await?.devices)
+    }
+
+    /// Enumerate Bluetooth devices and identify connected Xiaomi MMA (`0000fd2d`) peripherals.
+    pub async fn scan_devices(&self) -> Result<BluezScanResult> {
         let proxy = ObjectManagerProxy::builder(&self.connection)
             .destination(BLUEZ_SERVICE)?
             .path("/")?
@@ -54,13 +67,18 @@ impl BluezBackend {
             .await
             .context("Failed to query BlueZ managed objects")?;
 
-        let mut devices = Vec::new();
+        let mut result = BluezScanResult::default();
         for (path, interfaces) in objects {
-            if let Some(device) = parse_bluez_object(&path, &interfaces) {
-                devices.push(device);
+            if let Some((device, supports_xiaomi_mma)) = parse_bluez_object(&path, &interfaces) {
+                if device.connected && supports_xiaomi_mma {
+                    result
+                        .xiaomi_mma_targets
+                        .push((device.id.clone(), path.as_str().to_string()));
+                }
+                result.devices.push(device);
             }
         }
-        Ok(devices)
+        Ok(result)
     }
 
     pub async fn connect_device(&self, object_path: &str) -> Result<()> {
@@ -140,7 +158,7 @@ impl BluezBackend {
 
 type InterfaceMap = HashMap<zbus::names::OwnedInterfaceName, HashMap<String, OwnedValue>>;
 
-fn parse_bluez_object(path: &OwnedObjectPath, interfaces: &InterfaceMap) -> Option<Device> {
+fn parse_bluez_object(path: &OwnedObjectPath, interfaces: &InterfaceMap) -> Option<(Device, bool)> {
     let device_props = interfaces
         .iter()
         .find(|(iface, _)| iface.as_str() == DEVICE_IFACE)
@@ -178,20 +196,34 @@ fn parse_bluez_object(path: &OwnedObjectPath, interfaces: &InterfaceMap) -> Opti
         (false, None) => BatteryInfo::unavailable("Disconnected"),
     };
 
-    Some(Device {
-        id: DeviceId::bluetooth(&normalized_mac),
-        name,
-        category,
-        connection: ConnectionKind::Bluetooth {
-            address: normalized_mac,
-            object_path: path.as_str().to_string(),
+    let supports_xiaomi_mma = prop_string_list(device_props, "UUIDs")
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(XIAOMI_MMA_UUID));
+
+    Some((
+        Device {
+            id: DeviceId::bluetooth(&normalized_mac),
+            name,
+            category,
+            connection: ConnectionKind::Bluetooth {
+                address: normalized_mac,
+                object_path: path.as_str().to_string(),
+            },
+            connected,
+            battery,
+            supports_bluetooth_toggle: true,
+            action_state: DeviceActionState::Idle,
+            note: None,
         },
-        connected,
-        battery,
-        supports_bluetooth_toggle: true,
-        action_state: DeviceActionState::Idle,
-        note: None,
-    })
+        supports_xiaomi_mma,
+    ))
+}
+
+fn prop_string_list(props: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
+    let Some(val) = props.get(key) else {
+        return Vec::new();
+    };
+    Vec::<String>::try_from(val.clone()).unwrap_or_default()
 }
 
 fn prop_string(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
@@ -256,7 +288,7 @@ mod tests {
         );
 
         let path = OwnedObjectPath::try_from("/org/bluez/hci0/dev_24_B2_31_83_99_20").unwrap();
-        let dev = parse_bluez_object(&path, &ifaces).expect("device should parse");
+        let (dev, _xiaomi) = parse_bluez_object(&path, &ifaces).expect("device should parse");
 
         assert_eq!(dev.name, "Xiaomi OpenWear Stereo Pro");
         assert_eq!(dev.category, DeviceCategory::Earbuds);

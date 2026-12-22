@@ -5,7 +5,7 @@ Native Linux desktop application written in **Rust + GPUI (Wayland)** to monitor
 ## Features
 
 - **Unified Bluetooth & 2.4 GHz view**: Active peripherals at the top, standby dongles and offline paired Bluetooth devices below.
-- **Real-time Bluetooth (`BlueZ` + `UPower`)**: Instant updates via D-Bus signals (`PropertiesChanged`, `InterfacesAdded`/`Removed`), battery readouts, and one-click **Connect / Disconnect**.
+- **Real-time Bluetooth (`BlueZ` + `UPower`)**: Instant updates via D-Bus signals (`PropertiesChanged`, `InterfacesAdded`/`Removed`), battery readouts, split **L / R / Case** telemetry for Xiaomi / Redmi / POCO earbuds over RFCOMM (`0000fd2d`), and one-click **Connect / Disconnect**.
 - **Pure-Rust 2.4 GHz `hidraw` drivers**:
   - **MCHOSE A7 Pro (`5253:1021`)** & `0x5253` / `0x3837` M-HUB family (battery %, charging state, awake/standby detection).
   - **ASUS ROG Cetra Open Wireless (`0b05:1cac`)** & ROG SpeedNova headsets (split Left / Right / Case percentages + charging flags).
