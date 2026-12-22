@@ -8,6 +8,7 @@ use tracing::{debug, error, warn};
 use crate::backend::bluez::BluezBackend;
 use crate::backend::hid::HidBackend;
 use crate::backend::upower::{UpowerBackend, read_sysfs_peripheral_batteries};
+use crate::backend::wired_usb::WiredUsbBackend;
 use crate::backend::xiaomi_bt::{XiaomiBtClient, XiaomiSplitBattery};
 use crate::domain::{DeviceActionState, DeviceCommand, DeviceId, DeviceSnapshot, merge_sources};
 
@@ -26,9 +27,11 @@ pub enum ServiceEvent {
 
 type XiaomiCache = HashMap<DeviceId, (Instant, XiaomiSplitBattery)>;
 
-/// Collect a one-shot snapshot across BlueZ, Xiaomi RFCOMM, UPower/sysfs, and 2.4 GHz `hidraw`.
+/// Collect a one-shot snapshot across BlueZ, Xiaomi RFCOMM, UPower/sysfs, 2.4 GHz `hidraw`,
+/// and wired USB peripherals.
 pub async fn collect_snapshot_once() -> DeviceSnapshot {
     let hid_backend = Arc::new(HidBackend::new());
+    let wired_backend = Arc::new(WiredUsbBackend::new());
     let (bluez, upower) = match zbus::Connection::system().await {
         Ok(conn) => (
             Some(BluezBackend::new(conn.clone())),
@@ -60,6 +63,7 @@ pub async fn collect_snapshot_once() -> DeviceSnapshot {
         &mut cache,
         true,
         &hid_backend,
+        &wired_backend,
         &HashMap::new(),
     )
     .await;
@@ -79,6 +83,7 @@ async fn collect_with_backends(
     xiaomi_cache: &mut XiaomiCache,
     force_xiaomi_poll: bool,
     hid_backend: &Arc<HidBackend>,
+    wired_backend: &Arc<WiredUsbBackend>,
     pending_actions: &HashMap<DeviceId, DeviceActionState>,
 ) -> DeviceSnapshot {
     let mut warnings = Vec::new();
@@ -151,7 +156,27 @@ async fn collect_with_backends(
         });
     warnings.extend(hid_warnings);
 
-    let devices = merge_sources(bluez_devices, upower_devices, hid_devices, pending_actions);
+    // Exclude any USB VID:PID already managed as a 2.4 GHz wireless dongle.
+    let wireless_vid_pids: HashSet<(u16, u16)> = hid_devices
+        .iter()
+        .filter_map(|d| d.connection.usb_vid_pid())
+        .collect();
+    let wired_ref = Arc::clone(wired_backend);
+    let wired_devices =
+        tokio::task::spawn_blocking(move || wired_ref.scan_devices(&wireless_vid_pids))
+            .await
+            .unwrap_or_else(|err| {
+                error!("Wired USB scan worker panicked: {err}");
+                Vec::new()
+            });
+
+    let devices = merge_sources(
+        bluez_devices,
+        upower_devices,
+        hid_devices,
+        wired_devices,
+        pending_actions,
+    );
     DeviceSnapshot {
         devices,
         warnings,
@@ -194,6 +219,7 @@ async fn service_loop(
     evt_tx: async_channel::Sender<ServiceEvent>,
 ) {
     let hid_backend = Arc::new(HidBackend::new());
+    let wired_backend = Arc::new(WiredUsbBackend::new());
     let (bluez, upower) = match zbus::Connection::system().await {
         Ok(conn) => (
             Some(BluezBackend::new(conn.clone())),
@@ -234,6 +260,7 @@ async fn service_loop(
         &mut xiaomi_cache,
         true,
         &hid_backend,
+        &wired_backend,
         &pending_actions,
     )
     .await;
@@ -258,6 +285,7 @@ async fn service_loop(
                     &mut xiaomi_cache,
                     true,
                     &hid_backend,
+                    &wired_backend,
                     &pending_actions,
                 ).await;
                 if evt_tx.send(ServiceEvent::Snapshot(snap)).await.is_err() {
@@ -265,7 +293,6 @@ async fn service_loop(
                 }
             }
             Some(()) = bluez_change_rx.recv() => {
-                // Coalesce rapid bursts of BlueZ PropertiesChanged signals.
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 while bluez_change_rx.try_recv().is_ok() {}
                 let snap = collect_with_backends(
@@ -275,6 +302,7 @@ async fn service_loop(
                     &mut xiaomi_cache,
                     false,
                     &hid_backend,
+                    &wired_backend,
                     &pending_actions,
                 ).await;
                 if evt_tx.send(ServiceEvent::Snapshot(snap)).await.is_err() {
@@ -298,6 +326,7 @@ async fn service_loop(
                     &mut xiaomi_cache,
                     true,
                     &hid_backend,
+                    &wired_backend,
                     &pending_actions,
                 ).await;
                 if evt_tx.send(ServiceEvent::Snapshot(snap)).await.is_err() {
@@ -317,6 +346,24 @@ async fn service_loop(
                             &mut xiaomi_cache,
                             true,
                             &hid_backend,
+                            &wired_backend,
+                            &pending_actions,
+                        ).await;
+                        if evt_tx.send(ServiceEvent::Snapshot(snap)).await.is_err() {
+                            break;
+                        }
+                    }
+                    DeviceCommand::ForgetWired { id } => {
+                        let wired_ref = Arc::clone(&wired_backend);
+                        let _ = tokio::task::spawn_blocking(move || wired_ref.forget(&id)).await;
+                        let snap = collect_with_backends(
+                            bluez.as_ref(),
+                            upower.as_ref(),
+                            xiaomi.as_ref(),
+                            &mut xiaomi_cache,
+                            false,
+                            &hid_backend,
+                            &wired_backend,
                             &pending_actions,
                         ).await;
                         if evt_tx.send(ServiceEvent::Snapshot(snap)).await.is_err() {
@@ -339,6 +386,7 @@ async fn service_loop(
                             &mut xiaomi_cache,
                             false,
                             &hid_backend,
+                            &wired_backend,
                             &pending_actions,
                         ).await;
                         let _ = evt_tx.send(ServiceEvent::Snapshot(snap)).await;
@@ -368,6 +416,7 @@ async fn service_loop(
                             &mut xiaomi_cache,
                             false,
                             &hid_backend,
+                            &wired_backend,
                             &pending_actions,
                         ).await;
                         let _ = evt_tx.send(ServiceEvent::Snapshot(snap)).await;

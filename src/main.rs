@@ -98,6 +98,8 @@ fn print_device_table(snapshot: &periphery::domain::DeviceSnapshot) {
         for dev in &snapshot.devices {
             let status = if dev.connected {
                 "connected"
+            } else if dev.is_wired() {
+                "disconnected"
             } else {
                 "standby"
             };

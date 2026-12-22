@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use super::device::{
@@ -11,6 +11,7 @@ pub enum DeviceCommand {
     RefreshAll,
     ConnectBluetooth { id: DeviceId, object_path: String },
     DisconnectBluetooth { id: DeviceId, object_path: String },
+    ForgetWired { id: DeviceId },
 }
 
 /// Immutable snapshot delivered to the UI whenever device state changes.
@@ -31,12 +32,13 @@ impl Default for DeviceSnapshot {
     }
 }
 
-/// Merge device lists from BlueZ, UPower, and 2.4 GHz HID backends into a deduplicated,
-/// deterministically sorted list.
+/// Merge device lists from BlueZ, UPower, 2.4 GHz HID, and wired USB backends into a
+/// deduplicated, deterministically sorted list.
 pub fn merge_sources(
     bluez_devices: Vec<Device>,
     upower_devices: Vec<Device>,
     hid_devices: Vec<Device>,
+    wired_devices: Vec<Device>,
     pending_actions: &HashMap<DeviceId, DeviceActionState>,
 ) -> Vec<Device> {
     let mut merged: Vec<Device> = Vec::new();
@@ -73,6 +75,19 @@ pub fn merge_sources(
         merged.push(hid_dev);
     }
 
+    let mut seen_wired_ids: HashSet<DeviceId> = HashSet::new();
+    for wired_dev in wired_devices {
+        // Never duplicate a USB dongle already handled by a 2.4 GHz wireless driver.
+        if let Some(vp) = wired_dev.connection.usb_vid_pid()
+            && vid_pid_to_index.contains_key(&vp)
+        {
+            continue;
+        }
+        if seen_wired_ids.insert(wired_dev.id.clone()) {
+            merged.push(wired_dev);
+        }
+    }
+
     for device in &mut merged {
         if let Some(&action) = pending_actions.get(&device.id) {
             device.action_state = action;
@@ -80,9 +95,8 @@ pub fn merge_sources(
     }
 
     merged.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.battery.has_reading().cmp(&a.battery.has_reading()))
+        sort_group_rank(a)
+            .cmp(&sort_group_rank(b))
             .then_with(|| {
                 transport_sort_rank(&a.connection).cmp(&transport_sort_rank(&b.connection))
             })
@@ -96,11 +110,28 @@ pub fn merge_sources(
     merged
 }
 
+/// Primary ordering:
+/// 0: Connected wireless with battery telemetry
+/// 1: Connected wireless without battery telemetry
+/// 2: Connected wired USB peripherals
+/// 3: Standby / disconnected wireless peripherals
+/// 4: Disconnected wired USB history (lowest priority)
+fn sort_group_rank(d: &Device) -> u8 {
+    match (d.connected, d.is_wired(), d.battery.has_reading()) {
+        (true, false, true) => 0,
+        (true, false, false) => 1,
+        (true, true, _) => 2,
+        (false, false, _) => 3,
+        (false, true, _) => 4,
+    }
+}
+
 fn transport_sort_rank(connection: &ConnectionKind) -> u8 {
     match connection {
         ConnectionKind::Wireless24Ghz { .. } => 0,
         ConnectionKind::Bluetooth { .. } => 1,
         ConnectionKind::SystemPowerSupply { .. } => 2,
+        ConnectionKind::WiredUsb { .. } => 3,
     }
 }
 
@@ -152,6 +183,20 @@ mod tests {
         }
     }
 
+    fn sample_wired_device(vid: u16, pid: u16, name: &str, connected: bool) -> Device {
+        Device {
+            id: DeviceId::wired_usb(vid, pid),
+            name: name.to_string(),
+            category: DeviceCategory::Microphone,
+            connection: ConnectionKind::WiredUsb { vid, pid },
+            connected,
+            battery: BatteryInfo::Wired,
+            supports_bluetooth_toggle: false,
+            action_state: DeviceActionState::Idle,
+            note: None,
+        }
+    }
+
     #[test]
     fn deduplicates_upower_entry_matching_bluez_mac_and_enriches_battery() {
         let bt = vec![sample_bt_device(
@@ -177,14 +222,14 @@ mod tests {
             note: None,
         }];
 
-        let merged = merge_sources(bt, upower, Vec::new(), &HashMap::new());
+        let merged = merge_sources(bt, upower, Vec::new(), Vec::new(), &HashMap::new());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].battery.primary_percentage(), Some(40));
         assert!(merged[0].supports_bluetooth_toggle);
     }
 
     #[test]
-    fn sorts_connected_with_telemetry_first_then_without_telemetry_then_offline() {
+    fn sorts_connected_wireless_then_connected_wired_then_offline_wireless_then_offline_wired() {
         let bt = vec![
             sample_bt_device(
                 "AA:BB:CC:DD:EE:01",
@@ -237,8 +282,14 @@ mod tests {
                 note: None,
             },
         ];
+        let wired = vec![
+            sample_wired_device(0x14ed, 0x1012, "Old Wired Webcam", false),
+            sample_wired_device(0x14ed, 0x1013, "Shure MV7+", true),
+            // Duplicate VID:PID of MCHOSE 2.4 GHz dongle must be filtered out:
+            sample_wired_device(0x5253, 0x1021, "MCHOSE A7 Pro USB", true),
+        ];
 
-        let merged = merge_sources(bt, Vec::new(), hid, &HashMap::new());
+        let merged = merge_sources(bt, Vec::new(), hid, wired, &HashMap::new());
         let names: Vec<&str> = merged.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
@@ -246,7 +297,9 @@ mod tests {
                 "MCHOSE A7 Pro",
                 "Xiaomi OpenWear Stereo Pro",
                 "8BitDo Retro Keyboard",
+                "Shure MV7+",
                 "Offline Headphones",
+                "Old Wired Webcam",
             ]
         );
     }
@@ -266,7 +319,7 @@ mod tests {
         let mut pending = HashMap::new();
         pending.insert(id, DeviceActionState::Disconnecting);
 
-        let merged = merge_sources(bt, Vec::new(), Vec::new(), &pending);
+        let merged = merge_sources(bt, Vec::new(), Vec::new(), Vec::new(), &pending);
         assert_eq!(merged[0].action_state, DeviceActionState::Disconnecting);
     }
 }

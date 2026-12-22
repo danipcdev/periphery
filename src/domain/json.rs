@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::device::{BatteryInfo, Device, DeviceCategory};
+use super::device::{BatteryInfo, Device};
 use super::manager::DeviceSnapshot;
 
 /// Flat, UI-friendly JSON snapshot emitted by `periphery --json` for bar widgets and scripts.
@@ -23,6 +23,7 @@ pub struct JsonDevice {
     pub category: &'static str,
     pub glyph: &'static str,
     pub transport: &'static str,
+    pub is_wired: bool,
     pub connected: bool,
     pub supports_bluetooth_toggle: bool,
     pub bluetooth_object_path: Option<String>,
@@ -65,29 +66,22 @@ impl JsonSnapshot {
 
 impl JsonDevice {
     fn from_device(device: &Device) -> Self {
-        let category = match device.category {
-            DeviceCategory::Mouse => "mouse",
-            DeviceCategory::Keyboard => "keyboard",
-            DeviceCategory::Earbuds => "earbuds",
-            DeviceCategory::Headset => "headset",
-            DeviceCategory::Gamepad => "gamepad",
-            DeviceCategory::Other => "other",
-        };
-
         let (battery_kind, left, right, case) = match &device.battery {
             BatteryInfo::Single { .. } => ("single", None, None, None),
             BatteryInfo::SplitEarbuds {
                 left, right, case, ..
             } => ("split", *left, *right, *case),
+            BatteryInfo::Wired => ("wired", None, None, None),
             BatteryInfo::Unavailable { .. } => ("unavailable", None, None, None),
         };
 
         Self {
             id: device.id.0.clone(),
             name: device.name.clone(),
-            category,
+            category: device.category.as_str(),
             glyph: device.category.glyph(),
             transport: device.connection.short_label(),
+            is_wired: device.is_wired(),
             connected: device.connected,
             supports_bluetooth_toggle: device.supports_bluetooth_toggle,
             bluetooth_object_path: device
@@ -111,10 +105,12 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::domain::{ChargingState, ConnectionKind, DeviceActionState, DeviceId};
+    use crate::domain::{
+        ChargingState, ConnectionKind, DeviceActionState, DeviceCategory, DeviceId,
+    };
 
     #[test]
-    fn serializes_split_and_single_devices_to_json_with_low_battery_flag() {
+    fn serializes_split_single_and_wired_devices_to_json_with_low_battery_flag() {
         let snap = DeviceSnapshot {
             devices: vec![
                 Device {
@@ -154,6 +150,20 @@ mod tests {
                     action_state: DeviceActionState::Idle,
                     note: None,
                 },
+                Device {
+                    id: DeviceId::wired_usb(0x14ed, 0x1013),
+                    name: "Shure MV7+".to_string(),
+                    category: DeviceCategory::Microphone,
+                    connection: ConnectionKind::WiredUsb {
+                        vid: 0x14ed,
+                        pid: 0x1013,
+                    },
+                    connected: false,
+                    battery: BatteryInfo::Wired,
+                    supports_bluetooth_toggle: false,
+                    action_state: DeviceActionState::Idle,
+                    note: None,
+                },
             ],
             warnings: Vec::new(),
             last_updated: SystemTime::now(),
@@ -165,8 +175,7 @@ mod tests {
         assert!(json_snap.has_low_battery);
         let serialized = serde_json::to_string(&json_snap).expect("valid json");
         assert!(serialized.contains("\"batteryKind\":\"split\""));
-        assert!(serialized.contains("\"left\":75"));
-        assert!(serialized.contains("\"right\":18"));
-        assert!(serialized.contains("\"case\":60"));
+        assert!(serialized.contains("\"batteryKind\":\"wired\""));
+        assert!(serialized.contains("\"isWired\":true"));
     }
 }

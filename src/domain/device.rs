@@ -13,6 +13,10 @@ impl DeviceId {
         Self(format!("hid:{vid:04x}:{pid:04x}"))
     }
 
+    pub fn wired_usb(vid: u16, pid: u16) -> Self {
+        Self(format!("usb:{vid:04x}:{pid:04x}"))
+    }
+
     pub fn upower(object_path: &str) -> Self {
         Self(format!("upower:{object_path}"))
     }
@@ -36,6 +40,10 @@ pub enum ConnectionKind {
         pid: u16,
         hidraw_path: Option<String>,
     },
+    WiredUsb {
+        vid: u16,
+        pid: u16,
+    },
     SystemPowerSupply {
         native_path: String,
     },
@@ -46,7 +54,21 @@ impl ConnectionKind {
         match self {
             Self::Bluetooth { .. } => "Bluetooth",
             Self::Wireless24Ghz { .. } => "2.4 GHz",
+            Self::WiredUsb { .. } => "USB",
             Self::SystemPowerSupply { .. } => "Wireless",
+        }
+    }
+
+    pub fn is_wired(&self) -> bool {
+        matches!(self, Self::WiredUsb { .. })
+    }
+
+    pub fn usb_vid_pid(&self) -> Option<(u16, u16)> {
+        match self {
+            Self::Wireless24Ghz { vid, pid, .. } | Self::WiredUsb { vid, pid } => {
+                Some((*vid, *pid))
+            }
+            _ => None,
         }
     }
 
@@ -54,7 +76,7 @@ impl ConnectionKind {
         match self {
             Self::Bluetooth { address, .. } => Some(normalize_mac(address)),
             Self::SystemPowerSupply { native_path } => extract_mac_from_str(native_path),
-            Self::Wireless24Ghz { .. } => None,
+            Self::Wireless24Ghz { .. } | Self::WiredUsb { .. } => None,
         }
     }
 
@@ -73,6 +95,9 @@ pub enum DeviceCategory {
     Keyboard,
     Earbuds,
     Headset,
+    Microphone,
+    Audio,
+    Webcam,
     Gamepad,
     Other,
 }
@@ -84,6 +109,9 @@ impl DeviceCategory {
             Self::Keyboard => "Keyboard",
             Self::Earbuds => "Earbuds",
             Self::Headset => "Headset",
+            Self::Microphone => "Microphone",
+            Self::Audio => "Audio",
+            Self::Webcam => "Webcam",
             Self::Gamepad => "Gamepad",
             Self::Other => "Device",
         }
@@ -95,8 +123,39 @@ impl DeviceCategory {
             Self::Keyboard => "⌨",
             Self::Earbuds => "🎧",
             Self::Headset => "🎧",
+            Self::Microphone => "🎙",
+            Self::Audio => "🔊",
+            Self::Webcam => "📷",
             Self::Gamepad => "🎮",
             Self::Other => "⚡",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Keyboard => "keyboard",
+            Self::Earbuds => "earbuds",
+            Self::Headset => "headset",
+            Self::Microphone => "microphone",
+            Self::Audio => "audio",
+            Self::Webcam => "webcam",
+            Self::Gamepad => "gamepad",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Self {
+        match s {
+            "mouse" => Self::Mouse,
+            "keyboard" => Self::Keyboard,
+            "earbuds" => Self::Earbuds,
+            "headset" => Self::Headset,
+            "microphone" => Self::Microphone,
+            "audio" => Self::Audio,
+            "webcam" => Self::Webcam,
+            "gamepad" => Self::Gamepad,
+            _ => Self::Other,
         }
     }
 
@@ -116,6 +175,8 @@ impl DeviceCategory {
                 "input-keyboard" => return Self::Keyboard,
                 "input-gaming" => return Self::Gamepad,
                 "audio-headset" | "audio-headphones" => return Self::Headset,
+                "audio-input-microphone" => return Self::Microphone,
+                "camera-web" => return Self::Webcam,
                 _ => {}
             }
         }
@@ -128,6 +189,14 @@ impl DeviceCategory {
             || lower_name.contains("ultimate")
         {
             Self::Gamepad
+        } else if lower_name.contains("mic")
+            || lower_name.contains("mv7")
+            || lower_name.contains("yeti")
+            || lower_name.contains("podmic")
+        {
+            Self::Microphone
+        } else if lower_name.contains("webcam") || lower_name.contains("camera") {
+            Self::Webcam
         } else if lower_name.contains("headset") || lower_name.contains("headphone") {
             Self::Headset
         } else {
@@ -172,6 +241,7 @@ pub enum BatteryInfo {
         case: Option<u8>,
         charging: ChargingState,
     },
+    Wired,
     Unavailable {
         reason: String,
     },
@@ -190,7 +260,7 @@ impl BatteryInfo {
             Self::SplitEarbuds {
                 left, right, case, ..
             } => left.is_some() || right.is_some() || case.is_some(),
-            Self::Unavailable { .. } => false,
+            Self::Wired | Self::Unavailable { .. } => false,
         }
     }
 
@@ -204,14 +274,14 @@ impl BatteryInfo {
                 let active_bud_min = [*left, *right].into_iter().flatten().min();
                 active_bud_min.or(*case).map(|p| p.min(100))
             }
-            Self::Unavailable { .. } => None,
+            Self::Wired | Self::Unavailable { .. } => None,
         }
     }
 
     pub fn charging_state(&self) -> ChargingState {
         match self {
             Self::Single { charging, .. } | Self::SplitEarbuds { charging, .. } => *charging,
-            Self::Unavailable { .. } => ChargingState::Unknown,
+            Self::Wired | Self::Unavailable { .. } => ChargingState::Unknown,
         }
     }
 
@@ -243,6 +313,7 @@ impl BatteryInfo {
                     format!("{}{}", parts.join(" · "), charging.short_suffix())
                 }
             }
+            Self::Wired => "Wired".to_string(),
             Self::Unavailable { reason } => reason.clone(),
         }
     }
@@ -269,6 +340,12 @@ pub struct Device {
     pub supports_bluetooth_toggle: bool,
     pub action_state: DeviceActionState,
     pub note: Option<String>,
+}
+
+impl Device {
+    pub fn is_wired(&self) -> bool {
+        self.connection.is_wired()
+    }
 }
 
 /// Normalize a MAC address (`24_b2_31_83_99_20` or `24:b2:31:83:99:20`) to uppercase `XX:XX:...`.
@@ -355,6 +432,10 @@ mod tests {
         assert_eq!(
             DeviceCategory::from_bluez_icon(None, "8BitDo Retro R8"),
             DeviceCategory::Mouse
+        );
+        assert_eq!(
+            DeviceCategory::from_bluez_icon(None, "Shure MV7+"),
+            DeviceCategory::Microphone
         );
     }
 }
