@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Periphery
+GenericName=Wireless Peripheral Monitor
+Comment=Monitor Bluetooth and 2.4 GHz wireless device batteries and toggle Bluetooth connections
+Exec=periphery
+Icon=battery-good
+Terminal=false
+Type=Application
+Categories=Utility;HardwareSettings;System;
+Keywords=battery;bluetooth;wireless;mouse;keyboard;headset;2.4ghz;
+StartupWMClass=periphery

@@ -1,14 +1,45 @@
 # Periphery
 
-Native Linux desktop application built with **Rust** and **GPUI (Wayland)** to monitor battery levels of wireless peripherals across **Bluetooth** and **2.4 GHz USB dongles**, with quick **Connect / Disconnect** actions for Bluetooth devices and automatic **Omarchy** theme synchronization.
+Native Linux desktop application written in **Rust + GPUI (Wayland)** to monitor battery levels of wireless peripherals across **Bluetooth** and **2.4 GHz USB dongles**, with quick **Connect / Disconnect** actions for Bluetooth devices and automatic **Omarchy** theme syncing.
 
 ## Features
 
-- Unified view of Bluetooth and 2.4 GHz wireless peripherals.
-- Real-time Bluetooth status, battery reporting (`BlueZ` + `UPower`), and one-click Connect / Disconnect actions.
-- Modular pure-Rust Linux `hidraw` drivers for 2.4 GHz wireless receivers (MCHOSE A7 Pro, ASUS ROG Cetra Open with split L/R/Case telemetry, 8BitDo receivers, and kernel-supported UPower peripherals).
-- Live theme syncing with `~/.config/omarchy/current/theme/colors.toml` (with a dark fallback theme).
-- Diagnostic CLI modes (`--list` and `--probe`) for headless checks and HID troubleshooting.
+- **Unified Bluetooth & 2.4 GHz view**: Active peripherals at the top, standby dongles and offline paired Bluetooth devices below.
+- **Real-time Bluetooth (`BlueZ` + `UPower`)**: Instant updates via D-Bus signals (`PropertiesChanged`, `InterfacesAdded`/`Removed`), battery readouts, and one-click **Connect / Disconnect**.
+- **Pure-Rust 2.4 GHz `hidraw` drivers**:
+  - **MCHOSE A7 Pro (`5253:1021`)** & `0x5253` / `0x3837` M-HUB family (battery %, charging state, awake/standby detection).
+  - **ASUS ROG Cetra Open Wireless (`0b05:1cac`)** & ROG SpeedNova headsets (split Left / Right / Case percentages + charging flags).
+  - **8BitDo Ultimate 2 (`2dc8:6013`)** (`0xFFA0` vendor HID battery query) and clean receiver detection for **8BitDo Retro Keyboard (`2dc8:5201`)** & **Retro R8 Mouse (`2dc8:5206`)**.
+  - Automatic fallback for any wireless peripheral supported by Linux kernel power supplies (`UPower` / `/sys/class/power_supply`).
+- **Live Omarchy theme sync**: Reads `~/.config/omarchy/current/theme/colors.toml` and hot-reloads on theme switches, with a dark fallback palette.
+- **Keyboard-first controls**: `R` to refresh, `Esc` or `Q` to close.
+
+## Install (Omarchy / Arch Linux)
+
+```bash
+./scripts/install.sh
+```
+
+Then install the `udev` rules once for non-root 2.4 GHz `hidraw` access:
+
+```bash
+sudo cp udev/99-periphery.rules /etc/udev/rules.d/99-periphery.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+Optional Hyprland window rule (floating centered popup):
+
+```ini
+windowrule = float on, size 500 640, center on, match:class ^(periphery)$
+```
+
+## CLI & Diagnostics
+
+```bash
+periphery          # Launch native GPUI window
+periphery --list   # Print all detected Bluetooth + 2.4 GHz devices and batteries
+periphery --probe  # Inspect raw USB hidraw descriptors and matched 2.4 GHz drivers
+```
 
 ## Development
 
@@ -16,6 +47,4 @@ Native Linux desktop application built with **Rust** and **GPUI (Wayland)** to m
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo run -- --list
-cargo run
 ```
