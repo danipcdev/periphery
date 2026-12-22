@@ -47,35 +47,40 @@ impl ThemePalette {
             .and_then(parse_hex_rgb)
             .unwrap_or((0x1a, 0x1b, 0x26));
         let fg_rgb = raw
-            .foreground
+            .bright_foreground
             .as_deref()
+            .or(raw.foreground.as_deref())
             .and_then(parse_hex_rgb)
             .unwrap_or((0xc0, 0xca, 0xf5));
         let accent_rgb = raw
             .accent
             .as_deref()
+            .or(raw.blue.as_deref())
             .or(raw.color4.as_deref())
             .and_then(parse_hex_rgb)
             .unwrap_or((0x7a, 0xa2, 0xf7));
         let red_rgb = raw
-            .color1
+            .red
             .as_deref()
-            .or(raw.red.as_deref())
+            .or(raw.color1.as_deref())
             .and_then(parse_hex_rgb)
             .unwrap_or((0xf7, 0x76, 0x8e));
         let green_rgb = raw
-            .color2
+            .green
             .as_deref()
+            .or(raw.color2.as_deref())
             .and_then(parse_hex_rgb)
             .unwrap_or((0x9e, 0xce, 0x6a));
         let yellow_rgb = raw
-            .color3
+            .yellow
             .as_deref()
+            .or(raw.color3.as_deref())
             .and_then(parse_hex_rgb)
             .unwrap_or((0xe0, 0xaf, 0x68));
         let muted_rgb = raw
-            .muted
+            .dark_foreground
             .as_deref()
+            .or(raw.muted.as_deref())
             .or(raw.color8.as_deref())
             .and_then(parse_hex_rgb)
             .unwrap_or_else(|| blend_rgb(bg_rgb, fg_rgb, 0.55));
@@ -86,21 +91,40 @@ impl ThemePalette {
             _ => relative_luminance(bg_rgb) > 0.5,
         };
 
-        // Derive crisp card/hover/border surfaces directly from background + foreground so
-        // every Omarchy theme (dark or light, high or low contrast) looks cohesive.
-        let surface_rgb = if is_light {
-            blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.04)
-        } else {
-            blend_rgb(bg_rgb, fg_rgb, 0.06)
-        };
-        let surface_hover_rgb = if is_light {
-            blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.08)
-        } else {
-            blend_rgb(bg_rgb, fg_rgb, 0.11)
-        };
-        let border_rgb = blend_rgb(bg_rgb, fg_rgb, if is_light { 0.14 } else { 0.13 });
+        let surface_rgb = raw
+            .lighter_background
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .filter(|&c| c != bg_rgb)
+            .unwrap_or_else(|| {
+                if is_light {
+                    blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.04)
+                } else {
+                    blend_rgb(bg_rgb, fg_rgb, 0.06)
+                }
+            });
 
-        // Ensure muted text stays readable even when a theme's color8 is very dark.
+        let surface_hover_rgb = raw
+            .selection
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .filter(|&c| c != surface_rgb)
+            .unwrap_or_else(|| {
+                if is_light {
+                    blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.08)
+                } else {
+                    blend_rgb(bg_rgb, fg_rgb, 0.11)
+                }
+            });
+
+        let border_rgb = raw
+            .muted
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(|m| blend_rgb(bg_rgb, m, 0.55))
+            .unwrap_or_else(|| blend_rgb(bg_rgb, fg_rgb, if is_light { 0.14 } else { 0.13 }));
+
+        // Ensure muted text stays readable even when a theme's muted color is very close to bg.
         let text_muted_rgb = if contrast_ratio(bg_rgb, muted_rgb) < 3.0 {
             blend_rgb(bg_rgb, fg_rgb, 0.62)
         } else {
@@ -135,10 +159,17 @@ impl ThemePalette {
 struct OmarchyColorsToml {
     mode: Option<String>,
     accent: Option<String>,
-    background: Option<String>,
-    foreground: Option<String>,
+    selection: Option<String>,
     muted: Option<String>,
+    background: Option<String>,
+    lighter_background: Option<String>,
+    foreground: Option<String>,
+    bright_foreground: Option<String>,
+    dark_foreground: Option<String>,
     red: Option<String>,
+    yellow: Option<String>,
+    green: Option<String>,
+    blue: Option<String>,
     color1: Option<String>,
     color2: Option<String>,
     color3: Option<String>,
@@ -146,26 +177,66 @@ struct OmarchyColorsToml {
     color8: Option<String>,
 }
 
-/// Resolve `~/.config/omarchy/current/theme/colors.toml`.
-pub fn omarchy_colors_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
+/// Candidate Omarchy `current/` directories (modern XDG state first, legacy XDG config fallback).
+fn omarchy_current_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(state) = env::var("XDG_STATE_HOME")
+        && !state.is_empty()
     {
-        return Some(PathBuf::from(xdg).join("omarchy/current/theme/colors.toml"));
+        dirs.push(PathBuf::from(state).join("omarchy/current"));
+    } else if let Ok(home) = env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".local/state/omarchy/current"));
     }
-    let home = env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".config/omarchy/current/theme/colors.toml"))
+
+    if let Ok(config) = env::var("XDG_CONFIG_HOME")
+        && !config.is_empty()
+    {
+        dirs.push(PathBuf::from(config).join("omarchy/current"));
+    } else if let Ok(home) = env::var("HOME") {
+        dirs.push(PathBuf::from(home).join(".config/omarchy/current"));
+    }
+
+    dirs
+}
+
+/// Resolve the active Omarchy `current/` directory containing `theme/colors.toml`.
+pub fn omarchy_current_dir() -> Option<PathBuf> {
+    let dirs = omarchy_current_dirs();
+    dirs.iter()
+        .find(|dir| dir.join("theme/colors.toml").exists())
+        .cloned()
+        .or_else(|| dirs.into_iter().find(|dir| dir.exists()))
+}
+
+/// Resolve the active Omarchy `colors.toml` path.
+pub fn omarchy_colors_path() -> Option<PathBuf> {
+    omarchy_current_dir().map(|dir| dir.join("theme/colors.toml"))
 }
 
 /// Load the currently active Omarchy theme palette, falling back to a dark theme if absent.
 pub fn load_omarchy_theme() -> ThemePalette {
-    let Some(path) = omarchy_colors_path() else {
+    let Some(current_dir) = omarchy_current_dir() else {
         return ThemePalette::fallback_dark();
     };
-    load_omarchy_theme_from_path(&path)
+    load_omarchy_theme_from_current_dir(&current_dir)
+}
+
+pub fn load_omarchy_theme_from_current_dir(current_dir: &Path) -> ThemePalette {
+    let colors_path = current_dir.join("theme/colors.toml");
+    let theme_name = fs::read_to_string(current_dir.join("theme.name"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Omarchy".to_string());
+
+    load_omarchy_theme_from_path_with_name(&colors_path, &theme_name)
 }
 
 pub fn load_omarchy_theme_from_path(path: &Path) -> ThemePalette {
+    load_omarchy_theme_from_path_with_name(path, "Omarchy")
+}
+
+fn load_omarchy_theme_from_path_with_name(path: &Path, source_name: &str) -> ThemePalette {
     let Ok(contents) = fs::read_to_string(path) else {
         debug!(
             "Omarchy theme not found at {}, using fallback",
@@ -173,33 +244,31 @@ pub fn load_omarchy_theme_from_path(path: &Path) -> ThemePalette {
         );
         return ThemePalette::fallback_dark();
     };
-    parse_omarchy_toml(&contents).unwrap_or_else(|| {
+    parse_omarchy_toml_named(&contents, source_name).unwrap_or_else(|| {
         warn!("Failed to parse Omarchy colors.toml at {}", path.display());
         ThemePalette::fallback_dark()
     })
 }
 
 pub fn parse_omarchy_toml(contents: &str) -> Option<ThemePalette> {
-    let parsed: OmarchyColorsToml = toml::from_str(contents).ok()?;
-    Some(ThemePalette::from_raw_colors(&parsed, "Omarchy"))
+    parse_omarchy_toml_named(contents, "Omarchy")
 }
 
-/// Watch `~/.config/omarchy/current` for theme switches (including symlink replacements) and push
-/// updated palettes over the returned channel.
+pub fn parse_omarchy_toml_named(contents: &str, source_name: &str) -> Option<ThemePalette> {
+    let parsed: OmarchyColorsToml = toml::from_str(contents).ok()?;
+    Some(ThemePalette::from_raw_colors(&parsed, source_name))
+}
+
+/// Watch Omarchy's active theme directory (`~/.local/state/omarchy/current` or legacy
+/// `~/.config/omarchy/current`) for theme switches (`theme.generation`, `theme.name`, symlink
+/// swaps, and `colors.toml` updates) and push updated palettes over the returned channel.
 pub fn spawn_theme_watcher() -> async_channel::Receiver<ThemePalette> {
     let (tx, rx) = async_channel::unbounded();
 
-    let Some(colors_path) = omarchy_colors_path() else {
+    let Some(current_dir) = omarchy_current_dir() else {
         return rx;
     };
-    let watch_dir = colors_path
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
-    let Some(watch_dir) = watch_dir else {
-        return rx;
-    };
-    if !watch_dir.exists() {
+    if !current_dir.exists() {
         return rx;
     }
 
@@ -215,18 +284,30 @@ pub fn spawn_theme_watcher() -> async_channel::Receiver<ThemePalette> {
                 return;
             };
 
-            if let Err(err) = watcher.watch(&watch_dir, RecursiveMode::Recursive) {
+            // Watch `current/` non-recursively to catch atomic symlink/generation swaps, plus
+            // `current/theme/` for direct `colors.toml` edits.
+            if let Err(err) = watcher.watch(&current_dir, RecursiveMode::NonRecursive) {
                 warn!("Could not watch Omarchy theme directory: {err}");
                 return;
             }
+            let theme_dir = current_dir.join("theme");
+            if theme_dir.exists() {
+                let _ = watcher.watch(&theme_dir, RecursiveMode::NonRecursive);
+            }
 
-            let mut last_palette = load_omarchy_theme_from_path(&colors_path);
+            let mut last_palette = load_omarchy_theme_from_current_dir(&current_dir);
             while notify_rx.recv().is_ok() {
                 // Debounce rapid file/symlink swaps when Omarchy switches themes.
                 std::thread::sleep(Duration::from_millis(150));
                 while notify_rx.try_recv().is_ok() {}
 
-                let updated = load_omarchy_theme_from_path(&colors_path);
+                // Re-register watch on `current/theme` in case Omarchy swapped the directory/symlink.
+                let theme_dir = current_dir.join("theme");
+                if theme_dir.exists() {
+                    let _ = watcher.watch(&theme_dir, RecursiveMode::NonRecursive);
+                }
+
+                let updated = load_omarchy_theme_from_current_dir(&current_dir);
                 if updated != last_palette {
                     last_palette = updated.clone();
                     if tx.send_blocking(updated).is_err() {
@@ -295,20 +376,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_dark_omarchy_colors_toml() {
+    fn parses_modern_omarchy_state_colors_toml() {
         let toml = r##"
 mode = "dark"
 accent = "#7aa2f7"
+selection = "#292e42"
+muted = "#414868"
 background = "#1a1b26"
-foreground = "#c0caf5"
-color1 = "#f7768e"
-color2 = "#9ece6a"
-color3 = "#e0af68"
-color8 = "#565f89"
+lighter_background = "#24283b"
+foreground = "#a9b1d6"
+dark_foreground = "#565f89"
+bright_foreground = "#c0caf5"
+red = "#f7768e"
+yellow = "#e0af68"
+green = "#9ece6a"
 "##;
-        let palette = parse_omarchy_toml(toml).expect("valid dark toml");
+        let palette = parse_omarchy_toml_named(toml, "tokyo-night").expect("valid modern toml");
         assert!(!palette.is_light);
-        assert_eq!(palette.source_name, "Omarchy");
+        assert_eq!(palette.source_name, "tokyo-night");
+        assert_eq!(palette.surface, rgb_to_hsla((0x24, 0x28, 0x3b)));
+        assert_eq!(palette.surface_hover, rgb_to_hsla((0x29, 0x2e, 0x42)));
         assert_eq!(palette.battery_color(Some(85)), palette.battery_high);
         assert_eq!(palette.battery_color(Some(35)), palette.battery_mid);
         assert_eq!(palette.battery_color(Some(12)), palette.battery_low);
