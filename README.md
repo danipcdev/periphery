@@ -11,7 +11,8 @@ Native Linux desktop application written in **Rust + GPUI (Wayland)** to monitor
   - **ASUS ROG Cetra Open Wireless (`0b05:1cac`)** & ROG SpeedNova headsets (split Left / Right / Case percentages + charging flags).
   - **8BitDo Ultimate 2 (`2dc8:6013`)** (`0xFFA0` vendor HID battery query) and clean receiver detection for **8BitDo Retro Keyboard (`2dc8:5201`)** & **Retro R8 Mouse (`2dc8:5206`)**.
   - Automatic fallback for any wireless peripheral supported by Linux kernel power supplies (`UPower` / `/sys/class/power_supply`).
-- **Live Omarchy theme sync**: Reads `~/.config/omarchy/current/theme/colors.toml` and hot-reloads on theme switches, with a dark fallback palette.
+- **Live Omarchy theme sync**: Reads `~/.local/state/omarchy/current/theme/colors.toml` (with legacy `~/.config/omarchy/current/` fallback) and hot-reloads on theme switches, with a dark fallback palette.
+- **Native Omarchy top-bar plugin (`dani.periphery`)**: Always-on battery indicator in the top bar next to Bluetooth; left-click opens a native Omarchy popup card with all Bluetooth + 2.4 GHz devices and Connect/Disconnect actions, right-click opens the full GPUI window.
 - **Keyboard-first controls**: `R` to refresh, `Esc` or `Q` to close.
 
 ## Install (Omarchy / Arch Linux)
@@ -36,9 +37,12 @@ windowrule = float on, size 500 640, center on, match:class ^(periphery)$
 ## CLI & Diagnostics
 
 ```bash
-periphery          # Launch native GPUI window
-periphery --list   # Print all detected Bluetooth + 2.4 GHz devices and batteries
-periphery --probe  # Inspect raw USB hidraw descriptors and matched 2.4 GHz drivers
+periphery                        # Launch native GPUI window
+periphery --list                 # Print all detected Bluetooth + 2.4 GHz devices and batteries
+periphery --json                 # Emit machine-readable JSON snapshot (used by dani.periphery)
+periphery --connect <PATH>       # Connect a Bluetooth device by BlueZ object path
+periphery --disconnect <PATH>    # Disconnect a Bluetooth device by BlueZ object path
+periphery --probe                # Inspect raw USB hidraw descriptors and matched 2.4 GHz drivers
 ```
 
 ## Development

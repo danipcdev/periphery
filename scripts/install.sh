@@ -21,8 +21,9 @@ fi
 
 if [[ -d "${HOME}/.config/omarchy" ]]; then
     mkdir -p "${OMARCHY_PLUGINS_DIR}"
-    ln -sfn "${PLUGIN_SRC}" "${OMARCHY_PLUGINS_DIR}/${PLUGIN_ID}"
-    echo "    Plugin:  ${OMARCHY_PLUGINS_DIR}/${PLUGIN_ID} -> ${PLUGIN_SRC}"
+    rm -rf "${OMARCHY_PLUGINS_DIR}/${PLUGIN_ID}"
+    cp -r "${PLUGIN_SRC}" "${OMARCHY_PLUGINS_DIR}/${PLUGIN_ID}"
+    echo "    Plugin:  ${OMARCHY_PLUGINS_DIR}/${PLUGIN_ID}"
     if command -v omarchy >/dev/null 2>&1; then
         omarchy plugin validate "${OMARCHY_PLUGINS_DIR}/${PLUGIN_ID}"
         omarchy plugin enable "${PLUGIN_ID}" || true
