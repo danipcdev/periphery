@@ -1,0 +1,337 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::{Hsla, Rgba};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Deserialize;
+use tracing::{debug, warn};
+
+/// Semantic color tokens derived from Omarchy's active `colors.toml` (or dark fallback).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemePalette {
+    pub bg: Hsla,
+    pub surface: Hsla,
+    pub surface_hover: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+    pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub accent_fg: Hsla,
+    pub battery_high: Hsla,
+    pub battery_mid: Hsla,
+    pub battery_low: Hsla,
+    pub is_light: bool,
+    pub source_name: String,
+}
+
+impl ThemePalette {
+    pub fn fallback_dark() -> Self {
+        Self::from_raw_colors(&OmarchyColorsToml::default(), "Fallback Dark")
+    }
+
+    pub fn battery_color(&self, percentage: Option<u8>) -> Hsla {
+        match percentage {
+            Some(p) if p >= 50 => self.battery_high,
+            Some(p) if p >= 20 => self.battery_mid,
+            Some(_) => self.battery_low,
+            None => self.text_muted,
+        }
+    }
+
+    fn from_raw_colors(raw: &OmarchyColorsToml, source_name: &str) -> Self {
+        let bg_rgb = raw
+            .background
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0x1a, 0x1b, 0x26));
+        let fg_rgb = raw
+            .foreground
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0xc0, 0xca, 0xf5));
+        let accent_rgb = raw
+            .accent
+            .as_deref()
+            .or(raw.color4.as_deref())
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0x7a, 0xa2, 0xf7));
+        let red_rgb = raw
+            .color1
+            .as_deref()
+            .or(raw.red.as_deref())
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0xf7, 0x76, 0x8e));
+        let green_rgb = raw
+            .color2
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0x9e, 0xce, 0x6a));
+        let yellow_rgb = raw
+            .color3
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0xe0, 0xaf, 0x68));
+        let muted_rgb = raw
+            .muted
+            .as_deref()
+            .or(raw.color8.as_deref())
+            .and_then(parse_hex_rgb)
+            .unwrap_or_else(|| blend_rgb(bg_rgb, fg_rgb, 0.55));
+
+        let is_light = match raw.mode.as_deref() {
+            Some("light") => true,
+            Some("dark") => false,
+            _ => relative_luminance(bg_rgb) > 0.5,
+        };
+
+        // Derive crisp card/hover/border surfaces directly from background + foreground so
+        // every Omarchy theme (dark or light, high or low contrast) looks cohesive.
+        let surface_rgb = if is_light {
+            blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.04)
+        } else {
+            blend_rgb(bg_rgb, fg_rgb, 0.06)
+        };
+        let surface_hover_rgb = if is_light {
+            blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.08)
+        } else {
+            blend_rgb(bg_rgb, fg_rgb, 0.11)
+        };
+        let border_rgb = blend_rgb(bg_rgb, fg_rgb, if is_light { 0.14 } else { 0.13 });
+
+        // Ensure muted text stays readable even when a theme's color8 is very dark.
+        let text_muted_rgb = if contrast_ratio(bg_rgb, muted_rgb) < 3.0 {
+            blend_rgb(bg_rgb, fg_rgb, 0.62)
+        } else {
+            muted_rgb
+        };
+
+        let accent_fg_rgb = if relative_luminance(accent_rgb) > 0.42 {
+            (0x11, 0x13, 0x1a)
+        } else {
+            (0xf8, 0xf8, 0xf2)
+        };
+
+        Self {
+            bg: rgb_to_hsla(bg_rgb),
+            surface: rgb_to_hsla(surface_rgb),
+            surface_hover: rgb_to_hsla(surface_hover_rgb),
+            border: rgb_to_hsla(border_rgb),
+            text: rgb_to_hsla(fg_rgb),
+            text_muted: rgb_to_hsla(text_muted_rgb),
+            accent: rgb_to_hsla(accent_rgb),
+            accent_fg: rgb_to_hsla(accent_fg_rgb),
+            battery_high: rgb_to_hsla(green_rgb),
+            battery_mid: rgb_to_hsla(yellow_rgb),
+            battery_low: rgb_to_hsla(red_rgb),
+            is_light,
+            source_name: source_name.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OmarchyColorsToml {
+    mode: Option<String>,
+    accent: Option<String>,
+    background: Option<String>,
+    foreground: Option<String>,
+    muted: Option<String>,
+    red: Option<String>,
+    color1: Option<String>,
+    color2: Option<String>,
+    color3: Option<String>,
+    color4: Option<String>,
+    color8: Option<String>,
+}
+
+/// Resolve `~/.config/omarchy/current/theme/colors.toml`.
+pub fn omarchy_colors_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("omarchy/current/theme/colors.toml"));
+    }
+    let home = env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/omarchy/current/theme/colors.toml"))
+}
+
+/// Load the currently active Omarchy theme palette, falling back to a dark theme if absent.
+pub fn load_omarchy_theme() -> ThemePalette {
+    let Some(path) = omarchy_colors_path() else {
+        return ThemePalette::fallback_dark();
+    };
+    load_omarchy_theme_from_path(&path)
+}
+
+pub fn load_omarchy_theme_from_path(path: &Path) -> ThemePalette {
+    let Ok(contents) = fs::read_to_string(path) else {
+        debug!(
+            "Omarchy theme not found at {}, using fallback",
+            path.display()
+        );
+        return ThemePalette::fallback_dark();
+    };
+    parse_omarchy_toml(&contents).unwrap_or_else(|| {
+        warn!("Failed to parse Omarchy colors.toml at {}", path.display());
+        ThemePalette::fallback_dark()
+    })
+}
+
+pub fn parse_omarchy_toml(contents: &str) -> Option<ThemePalette> {
+    let parsed: OmarchyColorsToml = toml::from_str(contents).ok()?;
+    Some(ThemePalette::from_raw_colors(&parsed, "Omarchy"))
+}
+
+/// Watch `~/.config/omarchy/current` for theme switches (including symlink replacements) and push
+/// updated palettes over the returned channel.
+pub fn spawn_theme_watcher() -> async_channel::Receiver<ThemePalette> {
+    let (tx, rx) = async_channel::unbounded();
+
+    let Some(colors_path) = omarchy_colors_path() else {
+        return rx;
+    };
+    let watch_dir = colors_path
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let Some(watch_dir) = watch_dir else {
+        return rx;
+    };
+    if !watch_dir.exists() {
+        return rx;
+    }
+
+    std::thread::Builder::new()
+        .name("periphery-theme-watcher".to_string())
+        .spawn(move || {
+            let (notify_tx, notify_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
+            let Ok(mut watcher): notify::Result<RecommendedWatcher> =
+                notify::recommended_watcher(move |res| {
+                    let _ = notify_tx.send(res);
+                })
+            else {
+                return;
+            };
+
+            if let Err(err) = watcher.watch(&watch_dir, RecursiveMode::Recursive) {
+                warn!("Could not watch Omarchy theme directory: {err}");
+                return;
+            }
+
+            let mut last_palette = load_omarchy_theme_from_path(&colors_path);
+            while notify_rx.recv().is_ok() {
+                // Debounce rapid file/symlink swaps when Omarchy switches themes.
+                std::thread::sleep(Duration::from_millis(150));
+                while notify_rx.try_recv().is_ok() {}
+
+                let updated = load_omarchy_theme_from_path(&colors_path);
+                if updated != last_palette {
+                    last_palette = updated.clone();
+                    if tx.send_blocking(updated).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+
+    rx
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn rgb_to_hsla((r, g, b): (u8, u8, u8)) -> Hsla {
+    Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    }
+    .into()
+}
+
+fn blend_rgb(a: (u8, u8, u8), b: (u8, u8, u8), weight_b: f32) -> (u8, u8, u8) {
+    let w = weight_b.clamp(0.0, 1.0);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        ((f32::from(ca) * (1.0 - w)) + (f32::from(cb) * w))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn relative_luminance((r, g, b): (u8, u8, u8)) -> f32 {
+    let to_linear = |c: u8| -> f32 {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b)
+}
+
+fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dark_omarchy_colors_toml() {
+        let toml = r##"
+mode = "dark"
+accent = "#7aa2f7"
+background = "#1a1b26"
+foreground = "#c0caf5"
+color1 = "#f7768e"
+color2 = "#9ece6a"
+color3 = "#e0af68"
+color8 = "#565f89"
+"##;
+        let palette = parse_omarchy_toml(toml).expect("valid dark toml");
+        assert!(!palette.is_light);
+        assert_eq!(palette.source_name, "Omarchy");
+        assert_eq!(palette.battery_color(Some(85)), palette.battery_high);
+        assert_eq!(palette.battery_color(Some(35)), palette.battery_mid);
+        assert_eq!(palette.battery_color(Some(12)), palette.battery_low);
+    }
+
+    #[test]
+    fn detects_light_theme_automatically_from_background_luminance() {
+        let toml = r##"
+accent = "#1e66f5"
+background = "#eff1f5"
+foreground = "#4c4f69"
+color1 = "#d20f39"
+color2 = "#40a02b"
+color3 = "#df8e1d"
+"##;
+        let palette = parse_omarchy_toml(toml).expect("valid light toml");
+        assert!(palette.is_light);
+    }
+
+    #[test]
+    fn missing_file_returns_fallback_dark_palette() {
+        let palette = load_omarchy_theme_from_path(Path::new("/nonexistent/colors.toml"));
+        assert!(!palette.is_light);
+        assert_eq!(palette.source_name, "Fallback Dark");
+    }
+}
